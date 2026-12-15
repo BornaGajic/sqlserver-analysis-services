@@ -15,19 +15,14 @@ public class SsasTest : TestSetup
         var config = SetupConfiguration<SsasTest>();
         Container = SetupContainer(svc =>
         {
-            //svc.RegisterAnalysisServices<SsasSettings, FabricSsasFactory>(config); // Fabric SSAS or localhost
-            svc.RegisterAnalysisServices(config); // Default, AAS or localhost
+            svc.RegisterAnalysisServices(config); // The AnalysisService section: Provider, ConnectionString and Azure
 
-            // or
+            // or, a second server the section does not describe
 
-            svc.AddSsasInstance(config, "localhost", factory =>
+            svc.RegisterAnalysisServices("localhost", new AnalysisServerSettings
             {
-                return factory.WithConnection((cfg, svc) =>
-                {
-                    var settings = svc.GetRequiredService<IOptions<SsasSettings>>();
-                    cfg.UsingConnectionString(settings.Value.ConnectionString, new AzureResource()); // add your localhost database here (or in appsettings/client-secret)
-                })
-                .Create();
+                Provider = AnalysisServerType.SqlServerAnalysisServices,
+                ConnectionString = "Provider=MSOLAP.8;Data Source=localhost" // add your localhost database here
             });
         });
     }
@@ -37,7 +32,7 @@ public class SsasTest : TestSetup
     [RunnableInDebugOnly]
     public void T01()
     {
-        var ssas = Container.GetRequiredKeyedService<ISsas>("localhost");
+        var ssas = Container.GetRequiredKeyedService<IAnalysisService>("localhost");
 
         var query = ssas.Query<Region>(Region.QueryRegion);
 

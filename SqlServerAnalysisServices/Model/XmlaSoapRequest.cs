@@ -8,6 +8,6 @@
 
     public record XmlaSoapSettings
     {
-        public string EffectiveUserName { get; init; }
+        public AnalysisServiceIdentity Identity { get; init; }
     }
 }

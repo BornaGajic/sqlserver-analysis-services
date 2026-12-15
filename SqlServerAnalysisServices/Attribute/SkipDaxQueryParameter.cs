@@ -1,9 +1,8 @@
 ﻿namespace SqlServerAnalysisServices.Attribute;
 
-[AttributeUsage(AttributeTargets.Property)]
+[AttributeUsage(AttributeTargets.Property | AttributeTargets.Class)]
 public class SkipDaxQueryParameterAttribute : System.Attribute
 {
-    [Flags]
     public enum SkipCondition
     {
         SkipIfNull,

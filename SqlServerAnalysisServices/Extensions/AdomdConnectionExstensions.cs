@@ -17,11 +17,11 @@ internal static class AdomdConnectionExstensions
     /// </summary>
     public static AdomdCommand CreateCommand(this AdomdConnection connection, DaxQuery query)
     {
-        if (!string.IsNullOrWhiteSpace(query.Settings?.Database) && query.Settings.Database != connection.Database)
+        if (!string.IsNullOrWhiteSpace(query.Settings?.Database) && !string.Equals(query.Settings.Database, connection.Database, StringComparison.OrdinalIgnoreCase))
             connection.ChangeDatabase(query.Settings.Database);
 
-        if (!string.IsNullOrWhiteSpace(query.Settings?.EffectiveUserName))
-            connection.ChangeEffectiveUser(query.Settings.EffectiveUserName);
+        if (query.Settings?.Identity?.EffectiveUserName is string effectiveUserName)
+            connection.ChangeEffectiveUser(effectiveUserName);
 
         var cmd = connection.CreateCommand();
         cmd.CommandText = query.Query;

@@ -14,7 +14,7 @@ namespace SqlServerAnalysisServices.Model
 
     public record DaxQuerySettings
     {
-        public string EffectiveUserName { get; init; }
+        public AnalysisServiceIdentity Identity { get; init; }
         public string Database { get; init; }
         public int? Timeout { get; init; }
     }

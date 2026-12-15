@@ -10,12 +10,12 @@ internal class SsasRoleManager : ISsasRoleManager
     private const int CacheDurationMinutes = 5;
     private static readonly MemoryCache _cache = new MemoryCache($"{nameof(SsasRoleManager)}");
     private readonly string _databaseName;
-    private readonly Ssas _parent;
+    private readonly AnalysisEngine _engine;
 
-    public SsasRoleManager(string databaseName, Ssas parent)
+    public SsasRoleManager(string databaseName, AnalysisEngine engine)
     {
         _databaseName = databaseName;
-        _parent = parent;
+        _engine = engine;
     }
 
     public IEnumerable<SsasDatabaseRole> Roles
@@ -27,7 +27,7 @@ internal class SsasRoleManager : ISsasRoleManager
 
             if (roles is null)
             {
-                using var server = _parent.GetServer();
+                using var server = _engine.GetServer();
                 var db = server.Databases.FindByName(_databaseName);
 
                 roles = db.Model.Roles.Select(role => new SsasDatabaseRole
@@ -53,12 +53,12 @@ internal class SsasRoleManager : ISsasRoleManager
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
 
-        if (_parent.IsProcessing(_databaseName))
+        if (_engine.IsProcessing(_databaseName))
         {
             throw new Exception($"'{_databaseName}' is currently being processed.");
         }
 
-        using var server = _parent.GetServer();
+        using var server = _engine.GetServer();
         var db = server.Databases.FindByName(_databaseName);
         var role = db.Model.Roles.Find(roleName) ?? throw new Exception($"Role '{roleName}' does not exist.");
 
@@ -106,12 +106,12 @@ internal class SsasRoleManager : ISsasRoleManager
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
 
-        if (_parent.IsProcessing(_databaseName))
+        if (_engine.IsProcessing(_databaseName))
         {
             throw new Exception($"'{_databaseName}' is currently being processed.");
         }
 
-        using var server = _parent.GetServer();
+        using var server = _engine.GetServer();
         var db = server.Databases.FindByName(_databaseName);
 
         if (db.Model.Roles.ContainsName(name))
@@ -139,12 +139,12 @@ internal class SsasRoleManager : ISsasRoleManager
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
 
-        if (_parent.IsProcessing(_databaseName))
+        if (_engine.IsProcessing(_databaseName))
         {
             throw new Exception($"'{_databaseName}' is currently being processed.");
         }
 
-        using var server = _parent.GetServer();
+        using var server = _engine.GetServer();
         var db = server.Databases.FindByName(_databaseName);
 
         if (!db.Model.Roles.ContainsName(roleName))
@@ -167,7 +167,7 @@ internal class SsasRoleManager : ISsasRoleManager
 
         if (members is null)
         {
-            using var server = _parent.GetServer();
+            using var server = _engine.GetServer();
             var db = server.Databases.FindByName(_databaseName);
             var role = db.Model.Roles.Find(roleName) ?? throw new Exception($"Role: '{roleName}' does not exist.");
 
@@ -200,12 +200,12 @@ internal class SsasRoleManager : ISsasRoleManager
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
 
-        if (_parent.IsProcessing(_databaseName))
+        if (_engine.IsProcessing(_databaseName))
         {
             throw new Exception($"'{_databaseName}' is currently being processed.");
         }
 
-        using var server = _parent.GetServer();
+        using var server = _engine.GetServer();
         var db = server.Databases.FindByName(_databaseName);
         var role = db.Model.Roles.Find(roleName);
 
@@ -237,12 +237,12 @@ internal class SsasRoleManager : ISsasRoleManager
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(roleName);
 
-        if (_parent.IsProcessing(_databaseName))
+        if (_engine.IsProcessing(_databaseName))
         {
             throw new Exception($"'{_databaseName}' is currently being processed.");
         }
 
-        using var server = _parent.GetServer();
+        using var server = _engine.GetServer();
         var db = server.Databases.FindByName(_databaseName);
         var role = db.Model.Roles.Find(roleName) ?? throw new Exception($"Role '{roleName}' does not exists."); ;
 
@@ -258,7 +258,7 @@ internal class SsasRoleManager : ISsasRoleManager
         _cache.Remove(RolesCacheKey());
     }
 
-    private string RoleExternalMembersCacheKey(string roleName) => $"{nameof(GetRoleExternalMembers)}:{_databaseName}:{roleName}";
+    private string RoleExternalMembersCacheKey(string roleName) => $"{nameof(GetRoleExternalMembers)}:{_engine.Connection.DataSource}:{_databaseName}:{roleName}";
 
-    private string RolesCacheKey() => $"{nameof(Roles)}:{_databaseName}";
+    private string RolesCacheKey() => $"{nameof(Roles)}:{_engine.Connection.DataSource}:{_databaseName}";
 }

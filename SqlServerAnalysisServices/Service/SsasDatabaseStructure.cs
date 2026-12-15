@@ -11,10 +11,10 @@ internal class SsasDatabaseStructure : ISsasDatabaseStructure
 {
     private static readonly MemoryCache _cache = new MemoryCache($"{nameof(SsasDatabaseStructure)}");
 
-    public SsasDatabaseStructure(string databaseName, Ssas parent)
+    public SsasDatabaseStructure(string databaseName, AnalysisEngine engine)
     {
         DatabaseName = databaseName;
-        Parent = parent;
+        Engine = engine;
     }
 
     public SsasDatabaseDescription Description
@@ -36,15 +36,15 @@ internal class SsasDatabaseStructure : ISsasDatabaseStructure
     }
 
     internal string DatabaseName { get; }
-    internal Ssas Parent { get; }
+    internal AnalysisEngine Engine { get; }
 
     public SsasDatabase Properties()
     {
-        using var connection = Parent.GetConnection();
+        using var connection = Engine.GetConnection();
         connection.Open();
         connection.ChangeDatabase(DatabaseName);
 
-        using var server = Parent.GetServer();
+        using var server = Engine.GetServer();
 
         var database = server.Databases.FindByName(DatabaseName);
         database.Refresh();
@@ -62,16 +62,16 @@ internal class SsasDatabaseStructure : ISsasDatabaseStructure
 
     private ICollection<SsasTableDescription> TableDescriptions(CancellationToken cancellation = default)
     {
-        var tablesCacheKey = $"{nameof(TableDescriptions)}:{DatabaseName}";
+        var tablesCacheKey = $"{nameof(TableDescriptions)}:{Engine.Connection.DataSource}:{DatabaseName}";
         var tableDescriptions = _cache.Get(tablesCacheKey) as ICollection<SsasTableDescription>;
 
         if (tableDescriptions is null)
         {
-            using var connection = Parent.GetConnection();
+            using var connection = Engine.GetConnection();
             connection.Open();
             connection.ChangeDatabase(DatabaseName);
 
-            using var server = Parent.GetServer();
+            using var server = Engine.GetServer();
 
             var database = server.Databases.FindByName(DatabaseName);
             database.Refresh();

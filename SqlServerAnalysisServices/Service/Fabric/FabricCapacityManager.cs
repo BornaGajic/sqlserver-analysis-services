@@ -1,6 +1,8 @@
-﻿using Azure.ResourceManager;
+﻿using System.Net;
+using Azure.ResourceManager;
 using Azure;
 using Microsoft.Extensions.Options;
+using SqlServerAnalysisServices.Common;
 using SqlServerAnalysisServices.Model;
 using SqlServerAnalysisServices.Settings;
 using System.Runtime.Caching;
@@ -11,21 +13,33 @@ using SqlServerAnalysisServices.Extensions;
 
 namespace SqlServerAnalysisServices.Service;
 
-public class FabricCapacityManager
+/// <summary>
+/// Azure Resource Manager integration for the Fabric capacity behind the connection: reading its
+/// details, resuming, suspending and scaling it.
+/// </summary>
+public class FabricCapacityManager : IAnalysisServerManager
 {
-    internal const string NotConfiguredMessage = "Fabric capacity management is not configured.";
-    private const string CapacityDataCacheKey = "capacity-data";
+    internal const string NotManageableMessage = "The Fabric capacity cannot be managed: its resource or the identity to reach it is not configured.";
     private static readonly MemoryCache _memoryCache = new MemoryCache(nameof(FabricCapacityManager));
+    private readonly string _capacityCacheKey;
     private readonly AzureResource _azureResource;
     private readonly SemaphoreSlim _semaphore = new(1, 1);
 
-    public FabricCapacityManager(IOptions<SsasSettings> ssasSettings)
+    /// <summary>
+    /// Takes the connection rather than the settings: the capacity's coordinates and the identity that
+    /// reaches it are what the connection already carries.
+    /// </summary>
+    public FabricCapacityManager(SsasConnection ssasConnection)
     {
-        _azureResource = ssasSettings.Value.Azure;
+        _azureResource = ssasConnection.AzureResource ?? new AzureResource();
+
+        // The cache is shared, so the key names the capacity: managers for different capacities never answer with each
+        // other's state, and managers for the same one share it.
+        _capacityCacheKey = $"capacity-data:{_azureResource.SubscriptionId}/{_azureResource.ResourceGroupName}/{_azureResource.ResourceName}";
+
         FabricResource = new Lazy<FabricCapacityResource>(() =>
         {
-            var azTokenService = new AzureTokenCredentialService();
-            var armClient = new ArmClient(azTokenService.GetAzureTokenCredential(_azureResource));
+            var armClient = new ArmClient(ssasConnection.GetAzureSsasTokenCredential());
 
             var resourceId = FabricCapacityResource.CreateResourceIdentifier(
                 _azureResource.SubscriptionId,
@@ -37,15 +51,38 @@ public class FabricCapacityManager
         });
     }
 
-    public virtual bool IsConfigured => IsConfiguredAzureResource(_azureResource);
+    public virtual bool IsManageable => IsManageableAzureResource(_azureResource);
+    internal string CapacityCacheKey => _capacityCacheKey;
     private Lazy<FabricCapacityResource> FabricResource { get; }
+
+    /// <summary>
+    /// Fabric capacity SKUs are the F series - F2 through F2048. Checking the prefix catches the tier
+    /// of another provider pasted across environments, which would otherwise fail at Azure with a much
+    /// less obvious message.
+    /// </summary>
+    public virtual bool IsSkuSupported(string skuTier)
+        => !string.IsNullOrWhiteSpace(skuTier) && skuTier.StartsWith('F');
+
+    /// <summary>
+    /// A suspended capacity answers nothing, so it is resumed before the connection that is about to
+    /// be opened against it.
+    /// </summary>
+    public void EnsureAvailable(CancellationToken cancellationToken = default)
+    {
+        if (!IsManageable || IsActive(cancellationToken))
+        {
+            return;
+        }
+
+        Start(cancellationToken: cancellationToken);
+    }
 
     public virtual FabricCapacityData GetCapacityData(CancellationToken cancellation = default)
     {
-        EnsureConfigured();
+        EnsureManageable();
 
         return _memoryCache.GetOrAdd(
-            CapacityDataCacheKey,
+            _capacityCacheKey,
             GetServerDetailsCore,
             absoluteExpirationFromNow: TimeSpan.FromMinutes(10)
         );
@@ -59,10 +96,10 @@ public class FabricCapacityManager
 
     public virtual async ValueTask<FabricCapacityData> GetCapacityDataAsync(CancellationToken cancellation = default)
     {
-        EnsureConfigured();
+        EnsureManageable();
 
         return await _memoryCache.GetOrAddAsync(
-            CapacityDataCacheKey,
+            _capacityCacheKey,
             GetServerDetailsCore,
             absoluteExpirationFromNow: TimeSpan.FromMinutes(10)
         );
@@ -74,73 +111,59 @@ public class FabricCapacityManager
         }
     }
 
-    public virtual bool IsActive() => IsConfigured && IsCapacityInState(FabricResourceState.Active);
-
-    public virtual async ValueTask<bool> IsActiveAsync() => IsConfigured && await IsCapacityInStateAsync(FabricResourceState.Active);
-
-    public virtual bool Resume(
-        Action onStartHandler = null,
-        CancellationToken cancellationToken = default
-    )
+    public virtual async ValueTask<SsasServer> GetServerAsync(CancellationToken cancellationToken = default)
     {
-        EnsureConfigured();
+        var capacity = await GetCapacityDataAsync(cancellationToken);
 
-        return StartOperation(
-            ct => IsCapacityInState(FabricResourceState.Active, ct),
-            FabricResource.Value.Resume,
-            onStartHandler,
-            cancellationToken
-        );
+        return new SsasServer
+        {
+            Name = capacity.Name,
+            FullName = capacity.Id?.ToString() ?? capacity.Name,
+            Location = capacity.Location.ToString(),
+            Tier = $"{capacity.Sku?.Tier} {capacity.Sku?.Name}".Trim(),
+            Sku = capacity.Sku?.Name,
+            State = capacity.Properties?.State?.ToString(),
+            Created = capacity.SystemData?.CreatedOn?.UtcDateTime ?? DateTime.MinValue,
+            CreatedBy = capacity.SystemData?.CreatedBy,
+            LastModified = capacity.SystemData?.LastModifiedOn?.UtcDateTime ?? DateTime.MinValue,
+            LastModifiedBy = capacity.SystemData?.LastModifiedBy,
+            Administrators = capacity.Properties?.AdministrationMembers
+        };
     }
 
-    public virtual async Task<bool> ResumeAsync(
-        Func<Task> onStartHandler = null,
+    public virtual bool IsActive(CancellationToken cancellationToken = default)
+        => IsManageable && IsCapacityInState(FabricResourceState.Active, cancellationToken);
+
+    public virtual async ValueTask<bool> IsActiveAsync(CancellationToken cancellationToken = default)
+        => IsManageable && await IsCapacityInStateAsync(FabricResourceState.Active, cancellationToken);
+
+    public virtual async Task<bool> PauseAsync(
+        Func<Task> onStarted = null,
         CancellationToken cancellationToken = default)
     {
-        EnsureConfigured();
+        EnsureManageable();
 
         return await StartOperationAsync(
-            ct => IsCapacityInStateAsync(FabricResourceState.Active, ct),
-            FabricResource.Value.ResumeAsync,
-            onStartHandler,
-            cancellationToken
-        );
-    }
-
-    public virtual bool Scale(
-        string tier,
-        Action onStartHandler = null,
-        CancellationToken cancellationToken = default
-    )
-    {
-        EnsureConfigured();
-        EnsureTier(tier);
-
-        var patch = new FabricCapacityPatch
-        {
-            Sku = new FabricSku(tier, FabricSkuTier.Fabric)
-        };
-
-        return StartOperation(
-            ct => IsCapacityAtTier(tier, ct),
-            (waitUntil, ct) => FabricResource.Value.Update(waitUntil, patch, ct),
-            onStartHandler,
+            FabricCapacityAction.Pause,
+            ct => IsCapacityInStateAsync(FabricResourceState.Suspended, ct),
+            SuspendCapacityAsync,
+            onStarted,
             cancellationToken
         );
     }
 
     public virtual async Task<bool> ScaleAsync(
-        string tier,
+        string skuTier,
         bool withShutdown = false,
-        Func<Task> onStartHandler = null,
+        Func<Task> onStarted = null,
         CancellationToken cancellationToken = default)
     {
-        EnsureConfigured();
-        EnsureTier(tier);
+        EnsureManageable();
+        EnsureTier(skuTier);
 
         var patch = new FabricCapacityPatch
         {
-            Sku = new FabricSku(tier, FabricSkuTier.Fabric)
+            Sku = new FabricSku(skuTier, FabricSkuTier.Fabric)
         };
 
         // A shutdown scale drives its own suspend/resume steps to completion, so it ignores the caller's waitUntil.
@@ -149,26 +172,53 @@ public class FabricCapacityManager
             : (waitUntil, ct) => UpdateCapacityAsync(waitUntil, patch, ct);
 
         return await StartOperationAsync(
-            ct => IsCapacityAtTierAsync(tier, ct),
+            FabricCapacityAction.Scale,
+            ct => IsCapacityAtTierAsync(skuTier, ct),
             scale,
-            onStartHandler,
+            onStarted,
             cancellationToken
         );
     }
 
-    public virtual async Task<bool> SuspendAsync(
-        Func<Task> onStartHandler = null,
+    public virtual bool Start(
+        Action onStarted = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        EnsureManageable();
+
+        return StartOperation(
+            FabricCapacityAction.Resume,
+            ct => IsCapacityInState(FabricResourceState.Active, ct),
+            ResumeCapacity,
+            onStarted,
+            cancellationToken
+        );
+    }
+
+    public virtual async Task<bool> StartAsync(
+        Func<Task> onStarted = null,
         CancellationToken cancellationToken = default)
     {
-        EnsureConfigured();
+        EnsureManageable();
 
         return await StartOperationAsync(
-            ct => IsCapacityInStateAsync(FabricResourceState.Suspended, ct),
-            FabricResource.Value.SuspendAsync,
-            onStartHandler,
+            FabricCapacityAction.Resume,
+            ct => IsCapacityInStateAsync(FabricResourceState.Active, ct),
+            ResumeCapacityAsync,
+            onStarted,
             cancellationToken
         );
     }
+
+    protected virtual ArmOperation ResumeCapacity(WaitUntil waitUntil, CancellationToken cancellationToken)
+        => FabricResource.Value.Resume(waitUntil, cancellationToken);
+
+    protected virtual Task<ArmOperation> ResumeCapacityAsync(WaitUntil waitUntil, CancellationToken cancellationToken)
+        => FabricResource.Value.ResumeAsync(waitUntil, cancellationToken);
+
+    protected virtual Task<ArmOperation> SuspendCapacityAsync(WaitUntil waitUntil, CancellationToken cancellationToken)
+        => FabricResource.Value.SuspendAsync(waitUntil, cancellationToken);
 
     protected virtual Task<ArmOperation<FabricCapacityResource>> UpdateCapacityAsync(
         WaitUntil waitUntil,
@@ -176,36 +226,37 @@ public class FabricCapacityManager
         CancellationToken cancellationToken
     ) => FabricResource.Value.UpdateAsync(waitUntil, patch, cancellationToken);
 
-    private static void EnsureTier(string tier)
+    // Azure answers an identity without rights on the capacity with a raw authorization error naming its object id and scope.
+    private AnalysisServerNotAllowedException NotAllowed(FabricCapacityAction action, RequestFailedException exception)
+        => new(
+            $"This environment is not allowed to {action.ToString().ToLowerInvariant()} the Fabric capacity '{_azureResource.ResourceName}', so that has to be done where the capacity is managed.",
+            exception
+        );
+
+    private static void EnsureTier(string skuTier)
     {
-        if (string.IsNullOrWhiteSpace(tier))
+        if (string.IsNullOrWhiteSpace(skuTier))
         {
-            throw new ArgumentException("A target tier (SKU) must be provided to scale the capacity.", nameof(tier));
+            throw new ArgumentException("A target tier (SKU) must be provided to scale the capacity.", nameof(skuTier));
         }
     }
 
-    // Configured when the resource coordinates are present and it can authenticate via a client secret or a managed identity.
-    private static bool IsConfiguredAzureResource(AzureResource azure) =>
+    // Manageable when the resource coordinates are present and it can authenticate via a client secret or a managed identity.
+    private static bool IsManageableAzureResource(AzureResource azure) =>
         azure.IsValidResource() && (azure.IsValidClient() || azure.IsValidManagedIdentity());
 
-    private void EnsureConfigured()
+    private void EnsureManageable()
     {
-        if (!IsConfigured)
+        if (!IsManageable)
         {
-            throw new InvalidOperationException(NotConfiguredMessage);
+            throw new InvalidOperationException(NotManageableMessage);
         }
     }
 
-    private bool IsCapacityAtTier(string tier, CancellationToken cancellationToken = default)
-    {
-        var serverData = GetCapacityData(cancellationToken);
-        return string.Equals(serverData.Sku?.Name, tier, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private async ValueTask<bool> IsCapacityAtTierAsync(string tier, CancellationToken cancellationToken = default)
+    private async ValueTask<bool> IsCapacityAtTierAsync(string skuTier, CancellationToken cancellationToken = default)
     {
         var serverData = await GetCapacityDataAsync(cancellationToken);
-        return string.Equals(serverData.Sku?.Name, tier, StringComparison.OrdinalIgnoreCase);
+        return string.Equals(serverData.Sku?.Name, skuTier, StringComparison.OrdinalIgnoreCase);
     }
 
     private bool IsCapacityInState(FabricResourceState state, CancellationToken cancellationToken = default)
@@ -234,7 +285,7 @@ public class FabricCapacityManager
         {
             if (pause)
             {
-                await FabricResource.Value.SuspendAsync(WaitUntil.Completed, cancellationToken);
+                await SuspendCapacityAsync(WaitUntil.Completed, cancellationToken);
                 paused = true;
             }
 
@@ -245,22 +296,23 @@ public class FabricCapacityManager
             // Never skip the resume because the caller cancelled — the capacity was running before we paused it.
             if (paused)
             {
-                await FabricResource.Value.ResumeAsync(WaitUntil.Completed);
+                await ResumeCapacityAsync(WaitUntil.Completed, CancellationToken.None);
             }
 
             // A failed scale never reaches the caller's cache invalidation, so the state this sequence changed is dropped here.
-            _memoryCache.Remove(CapacityDataCacheKey);
+            _memoryCache.Remove(_capacityCacheKey);
         }
     }
 
     private bool StartOperation<TOperation>(
+        FabricCapacityAction action,
         Func<CancellationToken, bool> isAlreadySatisfied,
         Func<WaitUntil, CancellationToken, TOperation> operation,
-        Action onStartHandler = null,
+        Action onStarted = null,
         CancellationToken cancellationToken = default
     ) where TOperation : Operation
     {
-        EnsureConfigured();
+        EnsureManageable();
 
         if (isAlreadySatisfied(cancellationToken))
         {
@@ -274,29 +326,40 @@ public class FabricCapacityManager
                 return true;
             }
 
-            var result = operation(WaitUntil.Started, cancellationToken);
-            _memoryCache.Remove(CapacityDataCacheKey);
+            TOperation result;
 
-            if (onStartHandler is not null)
+            try
             {
-                onStartHandler();
+                result = operation(WaitUntil.Started, cancellationToken);
+            }
+            catch (RequestFailedException exception) when (exception.Status == (int)HttpStatusCode.Forbidden)
+            {
+                throw NotAllowed(action, exception);
+            }
+
+            _memoryCache.Remove(_capacityCacheKey);
+
+            if (onStarted is not null)
+            {
+                onStarted();
             }
 
             result.WaitForCompletionResponse(TimeSpan.FromSeconds(5), cancellationToken);
-            _memoryCache.Remove(CapacityDataCacheKey);
+            _memoryCache.Remove(_capacityCacheKey);
 
             return result.HasCompleted;
         }
     }
 
     private async Task<bool> StartOperationAsync<TOperation>(
+        FabricCapacityAction action,
         Func<CancellationToken, ValueTask<bool>> isAlreadySatisfied,
         Func<WaitUntil, CancellationToken, Task<TOperation>> operation,
-        Func<Task> onStartHandler = null,
+        Func<Task> onStarted = null,
         CancellationToken cancellationToken = default
     ) where TOperation : Operation
     {
-        EnsureConfigured();
+        EnsureManageable();
 
         if (await isAlreadySatisfied(cancellationToken))
         {
@@ -310,16 +373,26 @@ public class FabricCapacityManager
                 return true;
             }
 
-            var result = await operation(WaitUntil.Started, cancellationToken);
-            _memoryCache.Remove(CapacityDataCacheKey);
+            TOperation result;
 
-            if (onStartHandler is not null)
+            try
             {
-                await onStartHandler().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                result = await operation(WaitUntil.Started, cancellationToken);
+            }
+            catch (RequestFailedException exception) when (exception.Status == (int)HttpStatusCode.Forbidden)
+            {
+                throw NotAllowed(action, exception);
+            }
+
+            _memoryCache.Remove(_capacityCacheKey);
+
+            if (onStarted is not null)
+            {
+                await onStarted().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
 
             await result.WaitForCompletionResponseAsync(TimeSpan.FromSeconds(5), cancellationToken);
-            _memoryCache.Remove(CapacityDataCacheKey);
+            _memoryCache.Remove(_capacityCacheKey);
 
             return result.HasCompleted;
         }
